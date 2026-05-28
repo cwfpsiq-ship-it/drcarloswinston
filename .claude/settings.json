@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(./disciplinas/**)",
+      "Write(./disciplinas/**)",
+      "Edit(./disciplinas/**)",
+      "Bash(ls:*)",
+      "Bash(find ./disciplinas:*)",
+      "Bash(mkdir -p ./disciplinas/*)"
+    ]
+  }
+}

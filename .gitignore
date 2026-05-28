@@ -1,0 +1,8 @@
+disciplinas/*/livros/*.pdf
+disciplinas/*/livros/*.PDF
+disciplinas/*/livros/*.epub
+disciplinas/*/livros/*.EPUB
+.DS_Store
+*.swp
+.idea/
+.vscode/
