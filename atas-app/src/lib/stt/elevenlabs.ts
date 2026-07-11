@@ -1,7 +1,7 @@
 import type { SegmentoTranscricao } from '../types';
 import type { ResultadoStt } from './index';
 
-interface PalavraScribe {
+export interface PalavraScribe {
   text: string;
   start?: number;
   end?: number;
@@ -9,14 +9,16 @@ interface PalavraScribe {
   speaker_id?: string;
 }
 
-interface RespostaScribe {
+export interface TranscricaoScribe {
   language_code?: string;
   text: string;
   words?: PalavraScribe[];
 }
 
 // Junta as palavras do Scribe em segmentos contínuos por falante.
-function palavrasParaSegmentos(palavras: PalavraScribe[]): SegmentoTranscricao[] {
+export function palavrasParaSegmentos(
+  palavras: PalavraScribe[]
+): SegmentoTranscricao[] {
   const segmentos: SegmentoTranscricao[] = [];
   let atual: SegmentoTranscricao | null = null;
   for (const p of palavras) {
@@ -41,15 +43,37 @@ function palavrasParaSegmentos(palavras: PalavraScribe[]): SegmentoTranscricao[]
     .filter((s) => s.texto.length > 0);
 }
 
+export function scribeParaResultado(dados: TranscricaoScribe): {
+  segmentos: SegmentoTranscricao[];
+  duracaoSegundos: number | null;
+} {
+  const palavras = dados.words ?? [];
+  const segmentos =
+    palavras.length > 0
+      ? palavrasParaSegmentos(palavras)
+      : [{ speaker: 'speaker_0', inicio: 0, fim: 0, texto: dados.text ?? '' }];
+  const ultimoFim = palavras.length
+    ? Math.max(...palavras.map((p) => p.end ?? 0))
+    : null;
+  return {
+    segmentos: segmentos.filter((s) => s.texto.length > 0),
+    duracaoSegundos: ultimoFim,
+  };
+}
+
 export async function transcreverElevenLabs(
-  audio: Buffer,
-  mimeType: string
+  audioUrl: string
 ): Promise<ResultadoStt> {
+  // No Netlify as funções têm timeout curto, então usamos o modo assíncrono:
+  // a ElevenLabs chama nosso webhook quando a transcrição termina.
+  const usarWebhook = process.env.ELEVENLABS_USE_WEBHOOK === 'true';
+
   const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(audio)], { type: mimeType }), 'audio');
   form.append('model_id', 'scribe_v1');
+  form.append('cloud_storage_url', audioUrl);
   form.append('diarize', 'true');
   form.append('tag_audio_events', 'false');
+  if (usarWebhook) form.append('webhook', 'true');
 
   const resp = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
     method: 'POST',
@@ -60,15 +84,18 @@ export async function transcreverElevenLabs(
     const corpo = await resp.text();
     throw new Error(`ElevenLabs retornou ${resp.status}: ${corpo.slice(0, 500)}`);
   }
-  const dados = (await resp.json()) as RespostaScribe;
+  const dados = await resp.json();
 
-  const palavras = dados.words ?? [];
-  const segmentos =
-    palavras.length > 0
-      ? palavrasParaSegmentos(palavras)
-      : [{ speaker: 'speaker_0', inicio: 0, fim: 0, texto: dados.text }];
-  const ultimoFim = palavras.length
-    ? Math.max(...palavras.map((p) => p.end ?? 0))
-    : null;
-  return { segmentos, duracaoSegundos: ultimoFim };
+  if (usarWebhook) {
+    const requestId = dados.request_id;
+    if (!requestId) {
+      throw new Error(
+        'ElevenLabs não retornou request_id no modo webhook. Resposta: ' +
+          JSON.stringify(dados).slice(0, 300)
+      );
+    }
+    return { modo: 'aguardando_webhook', requestId };
+  }
+
+  return { modo: 'concluido', ...scribeParaResultado(dados as TranscricaoScribe) };
 }

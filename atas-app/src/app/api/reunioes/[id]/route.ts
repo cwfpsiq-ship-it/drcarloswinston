@@ -14,15 +14,22 @@ export async function GET(
   { params }: { params: { id: string } }
 ) {
   const id = Number(params.id);
-  const reuniao = obterReuniao(id);
-  if (!reuniao) {
-    return NextResponse.json({ erro: 'Reunião não encontrada.' }, { status: 404 });
+  try {
+    const reuniao = await obterReuniao(id);
+    if (!reuniao) {
+      return NextResponse.json({ erro: 'Reunião não encontrada.' }, { status: 404 });
+    }
+    const [transcricao, ata] = await Promise.all([
+      obterTranscricao(id),
+      obterAta(id),
+    ]);
+    return NextResponse.json({ reuniao, transcricao, ata });
+  } catch (e) {
+    return NextResponse.json(
+      { erro: e instanceof Error ? e.message : String(e) },
+      { status: 500 }
+    );
   }
-  return NextResponse.json({
-    reuniao,
-    transcricao: obterTranscricao(id),
-    ata: obterAta(id),
-  });
 }
 
 export async function PATCH(
@@ -30,11 +37,11 @@ export async function PATCH(
   { params }: { params: { id: string } }
 ) {
   const id = Number(params.id);
-  if (!obterReuniao(id)) {
+  if (!(await obterReuniao(id))) {
     return NextResponse.json({ erro: 'Reunião não encontrada.' }, { status: 404 });
   }
   const corpo = await req.json();
-  const campos: Record<string, unknown> = {};
+  const campos: Parameters<typeof atualizarReuniao>[1] = {};
   if (typeof corpo.titulo === 'string') campos.titulo = corpo.titulo.trim();
   if (typeof corpo.data === 'string') campos.data = corpo.data.trim();
   if (Array.isArray(corpo.participantes)) {
@@ -42,14 +49,14 @@ export async function PATCH(
       .map((p: unknown) => String(p).trim())
       .filter(Boolean);
   }
-  atualizarReuniao(id, campos);
-  return NextResponse.json(obterReuniao(id));
+  await atualizarReuniao(id, campos);
+  return NextResponse.json(await obterReuniao(id));
 }
 
 export async function DELETE(
   _req: NextRequest,
   { params }: { params: { id: string } }
 ) {
-  excluirReuniao(Number(params.id));
+  await excluirReuniao(Number(params.id));
   return NextResponse.json({ ok: true });
 }

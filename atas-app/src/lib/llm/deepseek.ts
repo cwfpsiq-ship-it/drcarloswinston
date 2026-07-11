@@ -45,14 +45,17 @@ Estrutura obrigatória da ata:
 ## Encaminhamentos
 (tabela Markdown com colunas: Ação | Responsável | Prazo — use "—" quando não informado; se não houver, escreva "Nenhum encaminhamento registrado.")`;
 
-export async function gerarAta(
+// Gera a ata em streaming (SSE da DeepSeek → chunks de texto).
+// Streaming é essencial no Netlify: a função começa a responder logo,
+// escapando do timeout de requisições síncronas.
+export async function* gerarAtaStream(
   reuniao: Reuniao,
   transcricaoComNomes: string
-): Promise<string> {
+): AsyncGenerator<string> {
   const apiKey = process.env.DEEPSEEK_API_KEY;
   if (!apiKey) {
     throw new Error(
-      'DEEPSEEK_API_KEY não configurada. Copie .env.example para .env e preencha a chave.'
+      'DEEPSEEK_API_KEY não configurada. Preencha a variável de ambiente (veja o README).'
     );
   }
 
@@ -86,16 +89,35 @@ Redija a ata desta reunião.`;
       ],
       temperature: 0.3,
       max_tokens: 4000,
+      stream: true,
     }),
   });
-  if (!resp.ok) {
+  if (!resp.ok || !resp.body) {
     const corpo = await resp.text();
     throw new Error(`DeepSeek retornou ${resp.status}: ${corpo.slice(0, 500)}`);
   }
-  const dados = (await resp.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const conteudo = dados.choices?.[0]?.message?.content;
-  if (!conteudo) throw new Error('DeepSeek não retornou conteúdo.');
-  return conteudo.trim();
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let pendente = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    pendente += decoder.decode(value, { stream: true });
+    const linhas = pendente.split('\n');
+    pendente = linhas.pop() ?? '';
+    for (const linha of linhas) {
+      const l = linha.trim();
+      if (!l.startsWith('data:')) continue;
+      const payload = l.slice(5).trim();
+      if (payload === '[DONE]') return;
+      try {
+        const json = JSON.parse(payload);
+        const delta = json.choices?.[0]?.delta?.content;
+        if (delta) yield delta as string;
+      } catch {
+        // linha SSE parcial/keep-alive — ignora
+      }
+    }
+  }
 }

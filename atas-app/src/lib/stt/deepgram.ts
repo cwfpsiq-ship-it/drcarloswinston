@@ -18,10 +18,10 @@ interface RespostaDeepgram {
   };
 }
 
-export async function transcreverDeepgram(
-  audio: Buffer,
-  mimeType: string
-): Promise<ResultadoStt> {
+// Modo síncrono com áudio por URL. Atenção: no Netlify o timeout de função
+// (~10s) limita este provedor a gravações curtas; prefira a ElevenLabs
+// com webhook para reuniões longas.
+export async function transcreverDeepgram(audioUrl: string): Promise<ResultadoStt> {
   const params = new URLSearchParams({
     model: 'nova-2',
     language: 'pt-BR',
@@ -34,9 +34,9 @@ export async function transcreverDeepgram(
     method: 'POST',
     headers: {
       Authorization: `Token ${process.env.DEEPGRAM_API_KEY!}`,
-      'Content-Type': mimeType,
+      'Content-Type': 'application/json',
     },
-    body: new Uint8Array(audio),
+    body: JSON.stringify({ url: audioUrl }),
   });
   if (!resp.ok) {
     const corpo = await resp.text();
@@ -61,6 +61,7 @@ export async function transcreverDeepgram(
       : [];
   }
   return {
+    modo: 'concluido',
     segmentos: segmentos.filter((s) => s.texto.length > 0),
     duracaoSegundos: dados.metadata?.duration ?? null,
   };

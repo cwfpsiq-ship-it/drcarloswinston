@@ -18,31 +18,50 @@ function formatarTempo(s: number): string {
   return `${String(m).padStart(2, '0')}:${String(seg).padStart(2, '0')}`;
 }
 
+// Lê a duração de um arquivo de áudio no próprio navegador
+function duracaoDoArquivo(arquivo: Blob): Promise<number | null> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(arquivo);
+    const audio = new Audio();
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => {
+      URL.revokeObjectURL(url);
+      resolve(Number.isFinite(audio.duration) ? audio.duration : null);
+    };
+    audio.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    audio.src = url;
+  });
+}
+
 export default function PaginaReuniao({ params }: { params: { id: string } }) {
   const id = Number(params.id);
   const [detalhe, setDetalhe] = useState<Detalhe | null>(null);
   const [erro, setErro] = useState('');
   const [enviandoAudio, setEnviandoAudio] = useState(false);
   const [gerandoAta, setGerandoAta] = useState(false);
+  const [ataParcial, setAtaParcial] = useState('');
   const [mostrarTranscricao, setMostrarTranscricao] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const carregar = useCallback(async () => {
     const resp = await fetch(`/api/reunioes/${id}`);
+    const corpo = await resp.json();
     if (!resp.ok) {
-      setErro('Reunião não encontrada.');
+      setErro(corpo.erro || 'Reunião não encontrada.');
       return null;
     }
-    const corpo = (await resp.json()) as Detalhe;
-    setDetalhe(corpo);
-    return corpo;
+    setDetalhe(corpo as Detalhe);
+    return corpo as Detalhe;
   }, [id]);
 
   useEffect(() => {
     carregar();
   }, [carregar]);
 
-  // Polling enquanto estiver transcrevendo
+  // Polling enquanto estiver transcrevendo (a transcrição chega via webhook)
   useEffect(() => {
     if (detalhe?.reuniao.status === 'transcrevendo' && !pollRef.current) {
       pollRef.current = setInterval(async () => {
@@ -51,7 +70,7 @@ export default function PaginaReuniao({ params }: { params: { id: string } }) {
           clearInterval(pollRef.current);
           pollRef.current = null;
         }
-      }, 3000);
+      }, 4000);
     }
     return () => {
       if (pollRef.current) {
@@ -61,21 +80,43 @@ export default function PaginaReuniao({ params }: { params: { id: string } }) {
     };
   }, [detalhe?.reuniao.status, carregar]);
 
+  // Upload em 3 passos: pede URL assinada, envia o arquivo DIRETO ao
+  // Supabase Storage (sem passar pelo Netlify) e confirma.
   async function enviarAudio(blob: Blob, duracao?: number) {
     setEnviandoAudio(true);
     setErro('');
     try {
-      const form = new FormData();
-      const nome =
-        blob instanceof File ? blob.name : `gravacao.${blob.type.includes('webm') ? 'webm' : 'audio'}`;
-      form.append('audio', blob, nome);
-      if (duracao) form.append('duracao', String(duracao));
-      const resp = await fetch(`/api/reunioes/${id}/audio`, {
+      const mimeType = blob.type || 'application/octet-stream';
+      const nomeArquivo = blob instanceof File ? blob.name : 'gravacao.webm';
+
+      const respUrl = await fetch(`/api/reunioes/${id}/audio`, {
         method: 'POST',
-        body: form,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mimeType, nomeArquivo }),
       });
-      const corpo = await resp.json();
-      if (!resp.ok) throw new Error(corpo.erro || 'Erro ao enviar áudio.');
+      const dadosUrl = await respUrl.json();
+      if (!respUrl.ok) throw new Error(dadosUrl.erro || 'Erro ao preparar o upload.');
+
+      const respUpload = await fetch(dadosUrl.uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': mimeType, 'x-upsert': 'true' },
+        body: blob,
+      });
+      if (!respUpload.ok) {
+        const texto = await respUpload.text();
+        throw new Error(
+          `Falha no envio do áudio para o storage (${respUpload.status}): ${texto.slice(0, 200)}`
+        );
+      }
+
+      const duracaoFinal = duracao ?? (await duracaoDoArquivo(blob));
+      const respConfirma = await fetch(`/api/reunioes/${id}/audio`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ caminho: dadosUrl.caminho, duracao: duracaoFinal }),
+      });
+      const corpo = await respConfirma.json();
+      if (!respConfirma.ok) throw new Error(corpo.erro || 'Erro ao confirmar o upload.');
       await carregar();
     } catch (e) {
       setErro(e instanceof Error ? e.message : String(e));
@@ -90,23 +131,38 @@ export default function PaginaReuniao({ params }: { params: { id: string } }) {
     const corpo = await resp.json();
     if (!resp.ok) {
       setErro(corpo.erro || 'Erro ao iniciar a transcrição.');
+      await carregar();
       return;
     }
     await carregar();
   }
 
+  // A ata chega em streaming: o texto vai aparecendo conforme é gerado
   async function gerarAta() {
     setGerandoAta(true);
+    setAtaParcial('');
     setErro('');
     try {
       const resp = await fetch(`/api/reunioes/${id}/ata`, { method: 'POST' });
-      const corpo = await resp.json();
-      if (!resp.ok) throw new Error(corpo.erro || 'Erro ao gerar a ata.');
+      if (!resp.ok) {
+        const corpo = await resp.json();
+        throw new Error(corpo.erro || 'Erro ao gerar a ata.');
+      }
+      const reader = resp.body!.getReader();
+      const decoder = new TextDecoder();
+      let texto = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        texto += decoder.decode(value, { stream: true });
+        setAtaParcial(texto);
+      }
       await carregar();
     } catch (e) {
       setErro(e instanceof Error ? e.message : String(e));
     } finally {
       setGerandoAta(false);
+      setAtaParcial('');
     }
   }
 
@@ -209,8 +265,9 @@ export default function PaginaReuniao({ params }: { params: { id: string } }) {
         </div>
         {reuniao.status === 'transcrevendo' ? (
           <p className="aviso" style={{ marginBottom: 0 }}>
-            ⏳ Transcrevendo o áudio… Isso costuma levar menos de um minuto
-            para cada 10 minutos de gravação. A página atualiza sozinha.
+            ⏳ Transcrevendo o áudio… Isso costuma levar alguns minutos para
+            reuniões longas. A página atualiza sozinha — você pode até fechar
+            e voltar depois.
           </p>
         ) : transcrita ? (
           <>
@@ -289,13 +346,25 @@ export default function PaginaReuniao({ params }: { params: { id: string } }) {
             <span className="passo-numero">4</span>
             <h2 style={{ margin: 0 }}>Ata da reunião</h2>
           </div>
-          {!mapeamentoCompleto && !ata && (
+          {!mapeamentoCompleto && !ata && !gerandoAta && (
             <p className="aviso">
               Dica: identifique todas as vozes no passo 3 antes de gerar a ata
               — assim ela sai com os nomes corretos.
             </p>
           )}
-          {ata ? (
+          {gerandoAta ? (
+            <>
+              <p className="suave">✨ Gerando a ata…</p>
+              {ataParcial && (
+                <pre
+                  className="transcricao-scroll"
+                  style={{ whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}
+                >
+                  {ataParcial}
+                </pre>
+              )}
+            </>
+          ) : ata ? (
             <>
               <details style={{ marginBottom: '0.75rem' }}>
                 <summary className="suave" style={{ cursor: 'pointer' }}>
@@ -305,9 +374,8 @@ export default function PaginaReuniao({ params }: { params: { id: string } }) {
                   className="botao"
                   style={{ marginTop: '0.5rem' }}
                   onClick={gerarAta}
-                  disabled={gerandoAta}
                 >
-                  {gerandoAta ? 'Gerando…' : '🔁 Regerar ata'}
+                  🔁 Regerar ata
                 </button>
               </details>
               <AtaEditor
@@ -320,9 +388,8 @@ export default function PaginaReuniao({ params }: { params: { id: string } }) {
             <button
               className="botao botao-primario botao-grande"
               onClick={gerarAta}
-              disabled={gerandoAta}
             >
-              {gerandoAta ? '⏳ Gerando ata…' : '✨ Gerar ata'}
+              ✨ Gerar ata
             </button>
           )}
         </div>

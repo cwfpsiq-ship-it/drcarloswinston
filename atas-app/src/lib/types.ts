@@ -15,6 +15,7 @@ export interface Reuniao {
   duracao_segundos: number | null;
   status: StatusReuniao;
   erro_msg: string | null;
+  stt_request_id: string | null;
   created_at: string;
 }
 

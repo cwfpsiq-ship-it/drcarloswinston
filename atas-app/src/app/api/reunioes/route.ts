@@ -4,7 +4,14 @@ import { criarReuniao, listarReunioes } from '@/lib/db';
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  return NextResponse.json(listarReunioes());
+  try {
+    return NextResponse.json(await listarReunioes());
+  } catch (e) {
+    return NextResponse.json(
+      { erro: e instanceof Error ? e.message : String(e) },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -20,6 +27,13 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   }
-  const reuniao = criarReuniao(titulo, data, participantes);
-  return NextResponse.json(reuniao, { status: 201 });
+  try {
+    const reuniao = await criarReuniao(titulo, data, participantes);
+    return NextResponse.json(reuniao, { status: 201 });
+  } catch (e) {
+    return NextResponse.json(
+      { erro: e instanceof Error ? e.message : String(e) },
+      { status: 500 }
+    );
+  }
 }

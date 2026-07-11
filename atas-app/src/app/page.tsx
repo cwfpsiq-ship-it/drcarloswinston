@@ -15,11 +15,24 @@ const ROTULO_STATUS: Record<string, string> = {
 
 export default function PaginaInicial() {
   const [reunioes, setReunioes] = useState<Reuniao[] | null>(null);
+  const [erro, setErro] = useState('');
 
   const carregar = () =>
     fetch('/api/reunioes')
-      .then((r) => r.json())
-      .then(setReunioes);
+      .then(async (r) => {
+        const corpo = await r.json();
+        if (!r.ok) {
+          setErro(corpo.erro || 'Erro ao carregar reuniões.');
+          setReunioes([]);
+          return;
+        }
+        setErro('');
+        setReunioes(corpo);
+      })
+      .catch((e) => {
+        setErro(String(e));
+        setReunioes([]);
+      });
 
   useEffect(() => {
     carregar();
@@ -36,6 +49,7 @@ export default function PaginaInicial() {
   return (
     <>
       <h1>Reuniões</h1>
+      {erro && <div className="erro">{erro}</div>}
       <div className="cartao">
         {reunioes === null ? (
           <p className="suave">Carregando…</p>

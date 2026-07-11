@@ -1,88 +1,57 @@
-import Database from 'better-sqlite3';
-import fs from 'fs';
-import path from 'path';
+import { BUCKET_AUDIO, getSupabase } from './supabase';
 import type { Ata, Reuniao, StatusReuniao, Transcricao } from './types';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-export const AUDIO_DIR = path.join(DATA_DIR, 'audio');
-
-let db: Database.Database | null = null;
-
-export function getDb(): Database.Database {
-  if (db) return db;
-  fs.mkdirSync(AUDIO_DIR, { recursive: true });
-  db = new Database(path.join(DATA_DIR, 'app.db'));
-  db.pragma('journal_mode = WAL');
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS reunioes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      titulo TEXT NOT NULL,
-      data TEXT NOT NULL,
-      participantes TEXT NOT NULL DEFAULT '[]',
-      audio_path TEXT,
-      duracao_segundos REAL,
-      status TEXT NOT NULL DEFAULT 'criada',
-      erro_msg TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE IF NOT EXISTS transcricoes (
-      reuniao_id INTEGER PRIMARY KEY REFERENCES reunioes(id) ON DELETE CASCADE,
-      segmentos TEXT NOT NULL DEFAULT '[]',
-      mapa_falantes TEXT NOT NULL DEFAULT '{}',
-      provedor TEXT NOT NULL DEFAULT ''
-    );
-    CREATE TABLE IF NOT EXISTS atas (
-      reuniao_id INTEGER PRIMARY KEY REFERENCES reunioes(id) ON DELETE CASCADE,
-      conteudo_md TEXT NOT NULL,
-      gerada_em TEXT NOT NULL DEFAULT (datetime('now')),
-      editada_em TEXT
-    );
-  `);
-  return db;
+function lancar(contexto: string, erro: { message: string } | null): void {
+  if (erro) throw new Error(`${contexto}: ${erro.message}`);
 }
 
-interface ReuniaoRow {
-  id: number;
-  titulo: string;
-  data: string;
-  participantes: string;
-  audio_path: string | null;
-  duracao_segundos: number | null;
-  status: StatusReuniao;
-  erro_msg: string | null;
-  created_at: string;
+export async function listarReunioes(): Promise<Reuniao[]> {
+  const { data, error } = await getSupabase()
+    .from('reunioes')
+    .select('*')
+    .order('data', { ascending: false })
+    .order('id', { ascending: false });
+  lancar('Erro ao listar reuniões', error);
+  return (data ?? []) as Reuniao[];
 }
 
-function rowToReuniao(row: ReuniaoRow): Reuniao {
-  return { ...row, participantes: JSON.parse(row.participantes) };
+export async function obterReuniao(id: number): Promise<Reuniao | null> {
+  const { data, error } = await getSupabase()
+    .from('reunioes')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+  lancar('Erro ao buscar reunião', error);
+  return (data as Reuniao) ?? null;
 }
 
-export function listarReunioes(): Reuniao[] {
-  const rows = getDb()
-    .prepare('SELECT * FROM reunioes ORDER BY data DESC, id DESC')
-    .all() as ReuniaoRow[];
-  return rows.map(rowToReuniao);
+export async function obterReuniaoPorRequestId(
+  requestId: string
+): Promise<Reuniao | null> {
+  const { data, error } = await getSupabase()
+    .from('reunioes')
+    .select('*')
+    .eq('stt_request_id', requestId)
+    .maybeSingle();
+  lancar('Erro ao buscar reunião pelo request_id', error);
+  return (data as Reuniao) ?? null;
 }
 
-export function obterReuniao(id: number): Reuniao | null {
-  const row = getDb().prepare('SELECT * FROM reunioes WHERE id = ?').get(id) as
-    | ReuniaoRow
-    | undefined;
-  return row ? rowToReuniao(row) : null;
-}
-
-export function criarReuniao(
+export async function criarReuniao(
   titulo: string,
   data: string,
   participantes: string[]
-): Reuniao {
-  const info = getDb()
-    .prepare('INSERT INTO reunioes (titulo, data, participantes) VALUES (?, ?, ?)')
-    .run(titulo, data, JSON.stringify(participantes));
-  return obterReuniao(Number(info.lastInsertRowid))!;
+): Promise<Reuniao> {
+  const { data: linha, error } = await getSupabase()
+    .from('reunioes')
+    .insert({ titulo, data, participantes })
+    .select()
+    .single();
+  lancar('Erro ao criar reunião', error);
+  return linha as Reuniao;
 }
 
-export function atualizarReuniao(
+export async function atualizarReuniao(
   id: number,
   campos: Partial<{
     titulo: string;
@@ -92,99 +61,111 @@ export function atualizarReuniao(
     duracao_segundos: number | null;
     status: StatusReuniao;
     erro_msg: string | null;
+    stt_request_id: string | null;
   }>
-): void {
-  const sets: string[] = [];
-  const valores: unknown[] = [];
-  for (const [chave, valor] of Object.entries(campos)) {
-    sets.push(`${chave} = ?`);
-    valores.push(chave === 'participantes' ? JSON.stringify(valor) : valor);
-  }
-  if (sets.length === 0) return;
-  valores.push(id);
-  getDb()
-    .prepare(`UPDATE reunioes SET ${sets.join(', ')} WHERE id = ?`)
-    .run(...valores);
+): Promise<void> {
+  if (Object.keys(campos).length === 0) return;
+  const { error } = await getSupabase().from('reunioes').update(campos).eq('id', id);
+  lancar('Erro ao atualizar reunião', error);
 }
 
-export function excluirReuniao(id: number): void {
-  const reuniao = obterReuniao(id);
+export async function excluirReuniao(id: number): Promise<void> {
+  const supabase = getSupabase();
+  const reuniao = await obterReuniao(id);
   if (reuniao?.audio_path) {
-    const caminho = path.join(AUDIO_DIR, reuniao.audio_path);
-    if (fs.existsSync(caminho)) fs.unlinkSync(caminho);
+    await supabase.storage.from(BUCKET_AUDIO).remove([reuniao.audio_path]);
   }
-  const conn = getDb();
-  conn.prepare('DELETE FROM atas WHERE reuniao_id = ?').run(id);
-  conn.prepare('DELETE FROM transcricoes WHERE reuniao_id = ?').run(id);
-  conn.prepare('DELETE FROM reunioes WHERE id = ?').run(id);
+  const { error } = await supabase.from('reunioes').delete().eq('id', id);
+  lancar('Erro ao excluir reunião', error);
 }
 
-interface TranscricaoRow {
-  reuniao_id: number;
-  segmentos: string;
-  mapa_falantes: string;
-  provedor: string;
+export async function obterTranscricao(
+  reuniaoId: number
+): Promise<Transcricao | null> {
+  const { data, error } = await getSupabase()
+    .from('transcricoes')
+    .select('*')
+    .eq('reuniao_id', reuniaoId)
+    .maybeSingle();
+  lancar('Erro ao buscar transcrição', error);
+  return (data as Transcricao) ?? null;
 }
 
-export function obterTranscricao(reuniaoId: number): Transcricao | null {
-  const row = getDb()
-    .prepare('SELECT * FROM transcricoes WHERE reuniao_id = ?')
-    .get(reuniaoId) as TranscricaoRow | undefined;
-  if (!row) return null;
-  return {
-    reuniao_id: row.reuniao_id,
-    segmentos: JSON.parse(row.segmentos),
-    mapa_falantes: JSON.parse(row.mapa_falantes),
-    provedor: row.provedor,
-  };
-}
-
-export function salvarTranscricao(
+export async function salvarTranscricao(
   reuniaoId: number,
   segmentos: Transcricao['segmentos'],
   provedor: string
-): void {
-  getDb()
-    .prepare(
-      `INSERT INTO transcricoes (reuniao_id, segmentos, mapa_falantes, provedor)
-       VALUES (?, ?, '{}', ?)
-       ON CONFLICT(reuniao_id) DO UPDATE SET segmentos = excluded.segmentos,
-         mapa_falantes = '{}', provedor = excluded.provedor`
-    )
-    .run(reuniaoId, JSON.stringify(segmentos), provedor);
+): Promise<void> {
+  const { error } = await getSupabase()
+    .from('transcricoes')
+    .upsert({ reuniao_id: reuniaoId, segmentos, mapa_falantes: {}, provedor });
+  lancar('Erro ao salvar transcrição', error);
 }
 
-export function salvarMapaFalantes(
+export async function salvarMapaFalantes(
   reuniaoId: number,
   mapa: Record<string, string>
-): void {
-  getDb()
-    .prepare('UPDATE transcricoes SET mapa_falantes = ? WHERE reuniao_id = ?')
-    .run(JSON.stringify(mapa), reuniaoId);
+): Promise<void> {
+  const { error } = await getSupabase()
+    .from('transcricoes')
+    .update({ mapa_falantes: mapa })
+    .eq('reuniao_id', reuniaoId);
+  lancar('Erro ao salvar identificação de falantes', error);
 }
 
-export function obterAta(reuniaoId: number): Ata | null {
-  const row = getDb()
-    .prepare('SELECT * FROM atas WHERE reuniao_id = ?')
-    .get(reuniaoId) as Ata | undefined;
-  return row ?? null;
+export async function obterAta(reuniaoId: number): Promise<Ata | null> {
+  const { data, error } = await getSupabase()
+    .from('atas')
+    .select('*')
+    .eq('reuniao_id', reuniaoId)
+    .maybeSingle();
+  lancar('Erro ao buscar ata', error);
+  return (data as Ata) ?? null;
 }
 
-export function salvarAta(reuniaoId: number, conteudoMd: string, editada = false): void {
-  if (editada) {
-    getDb()
-      .prepare(
-        `UPDATE atas SET conteudo_md = ?, editada_em = datetime('now') WHERE reuniao_id = ?`
-      )
-      .run(conteudoMd, reuniaoId);
-  } else {
-    getDb()
-      .prepare(
-        `INSERT INTO atas (reuniao_id, conteudo_md, gerada_em, editada_em)
-         VALUES (?, ?, datetime('now'), NULL)
-         ON CONFLICT(reuniao_id) DO UPDATE SET conteudo_md = excluded.conteudo_md,
-           gerada_em = datetime('now'), editada_em = NULL`
-      )
-      .run(reuniaoId, conteudoMd);
-  }
+export async function salvarAta(
+  reuniaoId: number,
+  conteudoMd: string,
+  editada = false
+): Promise<void> {
+  const agora = new Date().toISOString();
+  const { error } = editada
+    ? await getSupabase()
+        .from('atas')
+        .update({ conteudo_md: conteudoMd, editada_em: agora })
+        .eq('reuniao_id', reuniaoId)
+    : await getSupabase().from('atas').upsert({
+        reuniao_id: reuniaoId,
+        conteudo_md: conteudoMd,
+        gerada_em: agora,
+        editada_em: null,
+      });
+  lancar('Erro ao salvar ata', error);
+}
+
+// ---- Storage de áudio ----
+
+export async function criarUrlUploadAudio(
+  caminho: string
+): Promise<{ signedUrl: string; token: string }> {
+  const { data, error } = await getSupabase()
+    .storage.from(BUCKET_AUDIO)
+    .createSignedUploadUrl(caminho, { upsert: true });
+  lancar('Erro ao criar URL de upload', error);
+  return { signedUrl: data!.signedUrl, token: data!.token };
+}
+
+export async function criarUrlDownloadAudio(
+  caminho: string,
+  expiraEmSegundos = 3600
+): Promise<string> {
+  const { data, error } = await getSupabase()
+    .storage.from(BUCKET_AUDIO)
+    .createSignedUrl(caminho, expiraEmSegundos);
+  lancar('Erro ao criar URL do áudio', error);
+  return data!.signedUrl;
+}
+
+export async function removerAudio(caminho: string): Promise<void> {
+  await getSupabase().storage.from(BUCKET_AUDIO).remove([caminho]);
 }

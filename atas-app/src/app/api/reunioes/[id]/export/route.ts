@@ -21,30 +21,36 @@ export async function GET(
   { params }: { params: { id: string } }
 ) {
   const id = Number(params.id);
-  const reuniao = obterReuniao(id);
-  const ata = obterAta(id);
-  if (!reuniao || !ata) {
-    return NextResponse.json({ erro: 'Ata não encontrada.' }, { status: 404 });
-  }
+  try {
+    const [reuniao, ata] = await Promise.all([obterReuniao(id), obterAta(id)]);
+    if (!reuniao || !ata) {
+      return NextResponse.json({ erro: 'Ata não encontrada.' }, { status: 404 });
+    }
 
-  const formato = req.nextUrl.searchParams.get('formato') || 'md';
-  const base = `ata-${nomeArquivoSeguro(reuniao.titulo)}-${reuniao.data}`;
+    const formato = req.nextUrl.searchParams.get('formato') || 'md';
+    const base = `ata-${nomeArquivoSeguro(reuniao.titulo)}-${reuniao.data}`;
 
-  if (formato === 'docx') {
-    const buffer = await markdownParaDocx(ata.conteudo_md);
-    return new NextResponse(new Uint8Array(buffer), {
+    if (formato === 'docx') {
+      const buffer = await markdownParaDocx(ata.conteudo_md);
+      return new NextResponse(new Uint8Array(buffer), {
+        headers: {
+          'Content-Type':
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'Content-Disposition': `attachment; filename="${base}.docx"`,
+        },
+      });
+    }
+
+    return new NextResponse(ata.conteudo_md, {
       headers: {
-        'Content-Type':
-          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        'Content-Disposition': `attachment; filename="${base}.docx"`,
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${base}.md"`,
       },
     });
+  } catch (e) {
+    return NextResponse.json(
+      { erro: e instanceof Error ? e.message : String(e) },
+      { status: 500 }
+    );
   }
-
-  return new NextResponse(ata.conteudo_md, {
-    headers: {
-      'Content-Type': 'text/markdown; charset=utf-8',
-      'Content-Disposition': `attachment; filename="${base}.md"`,
-    },
-  });
 }

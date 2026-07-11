@@ -1,103 +1,113 @@
-import fs from 'fs';
 import path from 'path';
 import { NextRequest, NextResponse } from 'next/server';
-import { AUDIO_DIR, atualizarReuniao, obterReuniao } from '@/lib/db';
-import { EXTENSOES, MIME_POR_EXTENSAO, mimeDoAudio } from '@/lib/audio';
+import {
+  atualizarReuniao,
+  criarUrlDownloadAudio,
+  criarUrlUploadAudio,
+  obterReuniao,
+  removerAudio,
+} from '@/lib/db';
+import { EXTENSOES, MIME_POR_EXTENSAO } from '@/lib/audio';
 
 export const dynamic = 'force-dynamic';
 
-// Upload (gravação do navegador ou arquivo escolhido pelo usuário)
+// Passo 1 do upload: gera uma URL assinada para o navegador enviar o áudio
+// DIRETO ao Supabase Storage (contorna o limite de corpo das funções do Netlify).
+// Corpo: { mimeType, nomeArquivo }
 export async function POST(
   req: NextRequest,
   { params }: { params: { id: string } }
 ) {
   const id = Number(params.id);
-  const reuniao = obterReuniao(id);
-  if (!reuniao) {
-    return NextResponse.json({ erro: 'Reunião não encontrada.' }, { status: 404 });
-  }
+  try {
+    const reuniao = await obterReuniao(id);
+    if (!reuniao) {
+      return NextResponse.json({ erro: 'Reunião não encontrada.' }, { status: 404 });
+    }
 
-  const form = await req.formData();
-  const arquivo = form.get('audio');
-  if (!(arquivo instanceof File) || arquivo.size === 0) {
-    return NextResponse.json({ erro: 'Nenhum áudio enviado.' }, { status: 400 });
-  }
+    const corpo = await req.json();
+    const mimeType = String(corpo.mimeType || '').split(';')[0].toLowerCase();
+    const nomeArquivo = String(corpo.nomeArquivo || '');
 
-  const tipo = (arquivo.type || '').split(';')[0].toLowerCase();
-  let ext = EXTENSOES[tipo];
-  if (!ext) {
-    const extNome = path.extname(arquivo.name).slice(1).toLowerCase();
-    if (MIME_POR_EXTENSAO[extNome]) ext = extNome;
-  }
-  if (!ext) {
+    let ext = EXTENSOES[mimeType];
+    if (!ext) {
+      const extNome = path.extname(nomeArquivo).slice(1).toLowerCase();
+      if (MIME_POR_EXTENSAO[extNome]) ext = extNome;
+    }
+    if (!ext) {
+      return NextResponse.json(
+        { erro: `Formato de áudio não suportado: ${mimeType || nomeArquivo}` },
+        { status: 400 }
+      );
+    }
+
+    const caminho = `reuniao-${id}-${Date.now()}.${ext}`;
+    const { signedUrl } = await criarUrlUploadAudio(caminho);
+    return NextResponse.json({ uploadUrl: signedUrl, caminho });
+  } catch (e) {
     return NextResponse.json(
-      { erro: `Formato de áudio não suportado: ${tipo || arquivo.name}` },
-      { status: 400 }
+      { erro: e instanceof Error ? e.message : String(e) },
+      { status: 500 }
     );
   }
-
-  // Remove áudio anterior, se estiver trocando
-  if (reuniao.audio_path) {
-    const anterior = path.join(AUDIO_DIR, reuniao.audio_path);
-    if (fs.existsSync(anterior)) fs.unlinkSync(anterior);
-  }
-
-  const nomeArquivo = `reuniao-${id}-${Date.now()}.${ext}`;
-  const buffer = Buffer.from(await arquivo.arrayBuffer());
-  fs.writeFileSync(path.join(AUDIO_DIR, nomeArquivo), buffer);
-
-  const duracao = form.get('duracao');
-  atualizarReuniao(id, {
-    audio_path: nomeArquivo,
-    duracao_segundos: duracao ? Number(duracao) : null,
-    status: 'gravada',
-    erro_msg: null,
-  });
-  return NextResponse.json(obterReuniao(id));
 }
 
-// Playback do áudio salvo (usado pelo <audio> e pelo mapeamento de falantes)
-export async function GET(
+// Passo 2 do upload: o navegador confirma que o envio terminou.
+// Corpo: { caminho, duracao? }
+export async function PUT(
   req: NextRequest,
   { params }: { params: { id: string } }
 ) {
-  const reuniao = obterReuniao(Number(params.id));
-  if (!reuniao?.audio_path) {
-    return NextResponse.json({ erro: 'Áudio não encontrado.' }, { status: 404 });
-  }
-  const caminho = path.join(AUDIO_DIR, reuniao.audio_path);
-  if (!fs.existsSync(caminho)) {
-    return NextResponse.json({ erro: 'Arquivo de áudio ausente.' }, { status: 404 });
-  }
+  const id = Number(params.id);
+  try {
+    const reuniao = await obterReuniao(id);
+    if (!reuniao) {
+      return NextResponse.json({ erro: 'Reunião não encontrada.' }, { status: 404 });
+    }
+    const corpo = await req.json();
+    const caminho = String(corpo.caminho || '');
+    if (!caminho.startsWith(`reuniao-${id}-`)) {
+      return NextResponse.json({ erro: 'Caminho de áudio inválido.' }, { status: 400 });
+    }
 
-  const stat = fs.statSync(caminho);
-  const mime = mimeDoAudio(reuniao.audio_path);
-  const range = req.headers.get('range');
+    // Remove o áudio anterior se estiver trocando
+    if (reuniao.audio_path && reuniao.audio_path !== caminho) {
+      await removerAudio(reuniao.audio_path);
+    }
 
-  if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
-    const inicio = m && m[1] ? parseInt(m[1], 10) : 0;
-    const fim = m && m[2] ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
-    const trecho = await fs.promises
-      .readFile(caminho)
-      .then((b) => b.subarray(inicio, fim + 1));
-    return new NextResponse(new Uint8Array(trecho), {
-      status: 206,
-      headers: {
-        'Content-Type': mime,
-        'Content-Range': `bytes ${inicio}-${fim}/${stat.size}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': String(fim - inicio + 1),
-      },
+    await atualizarReuniao(id, {
+      audio_path: caminho,
+      duracao_segundos: corpo.duracao ? Number(corpo.duracao) : null,
+      status: 'gravada',
+      erro_msg: null,
+      stt_request_id: null,
     });
+    return NextResponse.json(await obterReuniao(id));
+  } catch (e) {
+    return NextResponse.json(
+      { erro: e instanceof Error ? e.message : String(e) },
+      { status: 500 }
+    );
   }
+}
 
-  const conteudo = await fs.promises.readFile(caminho);
-  return new NextResponse(new Uint8Array(conteudo), {
-    headers: {
-      'Content-Type': mime,
-      'Content-Length': String(stat.size),
-      'Accept-Ranges': 'bytes',
-    },
-  });
+// Playback: redireciona para uma URL assinada do Supabase (o <audio> segue o
+// redirect e o Range/streaming é servido pelo próprio Supabase CDN).
+export async function GET(
+  _req: NextRequest,
+  { params }: { params: { id: string } }
+) {
+  try {
+    const reuniao = await obterReuniao(Number(params.id));
+    if (!reuniao?.audio_path) {
+      return NextResponse.json({ erro: 'Áudio não encontrado.' }, { status: 404 });
+    }
+    const url = await criarUrlDownloadAudio(reuniao.audio_path);
+    return NextResponse.redirect(url, 302);
+  } catch (e) {
+    return NextResponse.json(
+      { erro: e instanceof Error ? e.message : String(e) },
+      { status: 500 }
+    );
+  }
 }
