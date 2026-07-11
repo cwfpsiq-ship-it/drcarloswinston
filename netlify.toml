@@ -1,0 +1,10 @@
+# Deploy do app de atas no Netlify.
+# O app mora na subpasta atas-app/ deste repositório.
+
+[build]
+  base = "atas-app"
+  command = "npm run build"
+  publish = ".next"
+
+[[plugins]]
+  package = "@netlify/plugin-nextjs"
